@@ -69,8 +69,7 @@ export default function AboutPage() {
               <div key={t.name} className="bg-slate-800/60 border border-slate-700/50 rounded-2xl p-5 text-center backdrop-blur hover:border-indigo-500/30 transition">
                 <div className="text-4xl mb-3">{t.emoji}</div>
                 <div className="text-white font-semibold text-sm">{t.name}</div>
-                <div className="text-indigo-400 text-xs mt-0.5">{t.role}</div>
-                <div className="text-slate-500 text-xs mt-2 leading-relaxed">{t.desc}</div>
+
               </div>
             ))}
           </div>
