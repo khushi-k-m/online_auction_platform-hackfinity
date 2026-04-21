@@ -3,6 +3,8 @@ const express = require('express');
 const cors    = require('cors');
 const http    = require('http');
 const { WebSocketServer, WebSocket } = require('ws');
+const nodemailer = require('nodemailer');
+const auth    = require('./middleware/auth.js');
 
 const app    = express();
 const server = http.createServer(app);
@@ -82,7 +84,54 @@ function addToFeed(entry) {
   if (inMemoryFeed.length > 100) inMemoryFeed.pop();
 }
 
-// ── GET /auctions ─────────────────────────────────────────────
+// ── POST /register ── NEW ENDPOINT
+app.post('/register', async (req, res) => {
+  const { name, email, password } = req.body;
+  if (!dbReady) return res.status(503).json({ error: 'DB offline' });
+
+  try {
+    const hashed = await auth.hashPassword(password);
+    const [result] = await db.query(
+      'INSERT INTO users (name, email, password, role) VALUES (?, ?, ?, ?)',
+      [name, email, hashed, 'user']
+    );
+    const token = auth.jwt.sign({ id: result.insertId, role: 'user' }, auth.JWT_SECRET, { expiresIn: '24h' });
+    res.json({ 
+      token, 
+      user: { id: result.insertId, name, email, role: 'user' }
+    });
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') {
+      return res.status(400).json({ error: 'Email already registered' });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── existing /login, auctions, bids... (unchanged)
+app.post('/login', async (req, res) => {
+  const { email, password } = req.body;
+  if (!dbReady) return res.status(503).json({ error: 'DB offline' });
+  
+  try {
+    const [users] = await db.query('SELECT * FROM users WHERE email = ? AND is_banned = FALSE', [email]);
+    if (!users.length) return res.status(401).json({ error: 'Invalid credentials' });
+    
+    const user = users[0];
+    const valid = await auth.verifyPassword(password, user.password);
+    if (!valid) return res.status(401).json({ error: 'Invalid credentials' });
+    
+    const token = auth.jwt.sign({ id: user.id, role: user.role }, auth.JWT_SECRET, { expiresIn: '24h' });
+    res.json({ 
+      token, 
+      user: { id: user.id, name: user.name, email: user.email, role: user.role, phone: user.phone }
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ── GET /auctions ───────────────────────────────────────────── (unchanged)
 app.get('/auctions', async (req, res) => {
   if (!dbReady) return res.status(503).json({ error: 'DB offline' });
   try {
@@ -118,7 +167,7 @@ app.get('/auctions', async (req, res) => {
   }
 });
 
-// ── POST /bids — save to DB + broadcast to ALL clients ────────
+// ── POST /bids (unchanged)
 app.post('/bids', async (req, res) => {
   const { auction_id, user_name, amount, auction_name, auction_image } = req.body;
   if (!auction_id || !user_name || !amount) {
@@ -165,17 +214,131 @@ app.post('/bids', async (req, res) => {
   res.json({ success: true, message: feedMsg });
 });
 
-// ── GET /live-feed ────────────────────────────────────────────
-app.get('/live-feed', async (req, res) => {
-  if (dbReady) {
-    try {
-      const [rows] = await db.query(
-        'SELECT message, user_name, amount, created_at FROM live_feed ORDER BY created_at DESC LIMIT 20'
-      );
-      return res.json(rows);
-    } catch { /* fall through to in-memory */ }
+// ── ADMIN ENDPOINTS (unchanged, but ADD BROADCAST later)
+app.get('/admin/users', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const [users] = await db.query(`
+      SELECT id, name, email, phone, role, is_banned, created_at 
+      FROM users 
+      WHERE is_banned = FALSE OR id = ?
+      ORDER BY created_at DESC
+    `, [req.user.id]);
+    res.json(users);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  res.json(inMemoryFeed.slice(0, 20).map(e => ({ message: e.message, user_name: e.user_name, amount: e.amount })));
+});
+
+app.patch('/admin/users/:id', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    await db.query('UPDATE users SET ? WHERE id = ?', [req.body, id]);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/admin/auctions', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const [rows] = await db.query(`
+      SELECT a.*, c.name as category_name,
+      COALESCE(u.name, 'No bids') as highest_bidder
+      FROM auctions a 
+      LEFT JOIN categories c ON c.id = a.category_id
+      LEFT JOIN (SELECT auction_id, u.name, b.amount 
+                 FROM bids b JOIN users u ON u.id = b.user_id 
+                 WHERE b.id = (SELECT id FROM bids WHERE auction_id = b.auction_id ORDER BY amount DESC LIMIT 1)
+                ) latest ON latest.auction_id = a.id
+      LEFT JOIN users u ON u.id = latest.user_id
+      ORDER BY a.created_at DESC
+    `);
+    res.json(rows.map(r => ({ ...r, endTime: new Date(r.end_time).getTime() })));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post('/admin/auctions', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const { name, description, image, category_id, start_price, condition_tag, seller_name, end_hours } = req.body;
+    const end_time = new Date(Date.now() + end_hours * 3600000);
+    const [result] = await db.query(`
+      INSERT INTO auctions (name, description, image, category_id, start_price, current_price, 
+                           condition_tag, seller_name, end_time) 
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `, [name, description, image, category_id, start_price, start_price, condition_tag, seller_name, end_time]);
+    
+    // Broadcast new item
+    broadcast({ type: 'item_update' });
+    
+    res.json({ id: result.insertId, success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/admin/auctions/:id', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    await db.query('UPDATE auctions SET ? WHERE id = ?', [req.body, id]);
+    
+    // Broadcast update
+    broadcast({ type: 'item_update' });
+    
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete('/admin/auctions/:id', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const { id } = req.params;
+    await db.query('DELETE FROM auctions WHERE id = ?', [id]);
+    
+    // Broadcast delete
+    broadcast({ type: 'item_update' });
+    
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/admin/bids', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const [rows] = await db.query(`
+      SELECT b.*, a.name as auction_name, a.image as auction_image,
+      u.name as bidder_name, u.phone as bidder_phone
+      FROM bids b 
+      JOIN auctions a ON a.id = b.auction_id
+      JOIN users u ON u.id = b.user_id
+      ORDER BY b.placed_at DESC
+    `);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/admin/stats', auth.requireAuth, auth.requireAdmin, async (req, res) => {
+  try {
+    const [[users], [auctions], [bids], [revenue]] = await Promise.all([
+      db.query('SELECT COUNT(*) as total FROM users'),
+      db.query('SELECT COUNT(*) as total FROM auctions'),
+      db.query('SELECT COUNT(*) as total FROM bids'),
+      db.query('SELECT SUM(current_price) as total FROM auctions WHERE status = \"live\"')
+    ]);
+    res.json({
+      total_users: Number(users[0].total),
+      total_auctions: Number(auctions[0].total),
+      total_bids: Number(bids[0].total),
+      total_revenue: Number(revenue[0].total || 0)
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
 });
 
 // ── GET /status ───────────────────────────────────────────────

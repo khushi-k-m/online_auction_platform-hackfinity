@@ -3,7 +3,7 @@ import Layout from '../components/Layout'
 import AuctionCard from '../components/AuctionCard'
 import BidModal from '../components/BidModal'
 import StripeModal from '../components/StripeModal'
-import { AUCTIONS, getAuctions, type Auction } from '../store'
+import { type Auction, fetchAuctions } from '../store'
 
 export type { Auction }
 
@@ -11,7 +11,7 @@ const API = 'http://localhost:3000'
 const WS  = 'ws://localhost:3000'
 
 export default function AuctionPage() {
-  const [auctions,        setAuctions]        = useState<Auction[]>(() => getAuctions())
+  const [auctions,        setAuctions]        = useState<Auction[]>([])
   const [selectedAuction, setSelectedAuction] = useState<Auction | null>(null)
   const [showBidModal,    setShowBidModal]    = useState(false)
   const [showPayModal,    setShowPayModal]    = useState(false)
@@ -25,25 +25,24 @@ export default function AuctionPage() {
   const wsRetryRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const user = JSON.parse(localStorage.getItem('auction_user') || '{}')
 
-  // ── sync when admin makes changes ─────────────────────────
+  // ── BroadcastChannel for multi-tab sync ──────────────────
   useEffect(() => {
-    const sync = () => setAuctions(getAuctions())
-    window.addEventListener('admin_items_updated', sync)
-    return () => window.removeEventListener('admin_items_updated', sync)
+    const bc = new BroadcastChannel('auction_updates');
+    const handleUpdate = () => fetchAuctions().then(setAuctions);
+    bc.addEventListener('message', handleUpdate);
+    return () => bc.removeEventListener('message', handleUpdate);
   }, [])
 
-  // ── try to load from backend, silently fall back to local ───
+  // ── load from backend API
   useEffect(() => {
-    fetch(`${API}/auctions`)
-      .then(r => r.ok ? r.json() : Promise.reject())
-      .then((data: Auction[]) => { setAuctions(data); setDbOnline(true) })
-      .catch(() => { setAuctions(getAuctions()); setDbOnline(false) })
-
+    fetchAuctions().then(setAuctions);
+    
     fetch(`${API}/live-feed`)
       .then(r => r.ok ? r.json() : Promise.reject())
       .then((rows: { message: string }[]) => setLiveFeed(rows.map(r => r.message)))
       .catch(() => {})
   }, [])
+
 
   // ── WebSocket — only connect once, no spam retry ─────────────
   const connectWS = useCallback(() => {
@@ -52,7 +51,7 @@ export default function AuctionPage() {
       const ws = new WebSocket(WS)
       wsRef.current = ws
       ws.onopen  = () => { setWsStatus('connected'); setDbOnline(true) }
-      ws.onmessage = (e) => {
+  ws.onmessage = (e) => {
         try {
           const data = JSON.parse(e.data)
           if (data.type === 'history') {
@@ -65,6 +64,13 @@ export default function AuctionPage() {
                 : a
             ))
             setLiveFeed(prev => [data.message || `🔨 ${data.bidder} bid ₹${Number(data.amount).toLocaleString('en-IN')} on ${data.item}`, ...prev.slice(0, 19)])
+          }
+          if (data.type === 'item_update') {
+            // Admin changed auctions - refetch
+            fetch(`${API}/auctions`)
+              .then(r => r.ok ? r.json() : Promise.reject())
+              .then(setAuctions)
+              .catch(() => {})
           }
         } catch { /* ignore */ }
       }
@@ -88,25 +94,7 @@ export default function AuctionPage() {
     }
   }, [connectWS])
 
-  // ── simulate live bids locally (always runs) ─────────────────
-  useEffect(() => {
-    const names = ['Rahul', 'Priya', 'Amit', 'Sneha', 'Kiran', 'Raj', 'Deepa', 'Vikram']
-    const interval = setInterval(() => {
-      setAuctions(prev => {
-        const live = prev.filter(a => a.endTime > Date.now() && a.highestBidder !== user.name)
-        if (!live.length) return prev
-        const auction  = live[Math.floor(Math.random() * live.length)]
-        const bidder   = names[Math.floor(Math.random() * names.length)]
-        const newPrice = auction.currentPrice + Math.floor(Math.random() * 5000) + 500
-        const msg      = `🔨 ${bidder} bid ₹${newPrice.toLocaleString('en-IN')} on ${auction.name}`
-        setLiveFeed(f => [msg, ...f.slice(0, 19)])
-        return prev.map(a => a.id === auction.id
-          ? { ...a, currentPrice: newPrice, highestBidder: bidder, totalBids: a.totalBids + 1 }
-          : a)
-      })
-    }, 4000)
-    return () => clearInterval(interval)
-  }, [user.name])
+
 
   // ── place bid ────────────────────────────────────────────────
   const handleBid = async (auction: Auction, amount: number) => {
@@ -145,7 +133,7 @@ export default function AuctionPage() {
     })
   }, [user.name])
 
-  const categories = ['All', ...Array.from(new Set(getAuctions().map(a => a.category)))]
+  const categories = ['All', ...Array.from(new Set(auctions.map(a => a.category)))]
   const filtered   = filter === 'All' ? auctions : auctions.filter(a => a.category === filter)
 
   return (

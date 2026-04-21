@@ -38,23 +38,38 @@ export default function LoginPage() {
     try {
       const endpoint = isRegister ? '/register' : '/login'
       const body = isRegister
-        ? { name: form.name, email: form.email, password: form.password, confirm_password: form.confirm, role: form.role }
-        : { email: form.email, password: form.password, role: form.role }
+        ? { name: form.name, email: form.email, password: form.password }
+        : { email: form.email, password: form.password }
 
-      const res  = await fetch(`${API}${endpoint}`, {
+      const res  = await fetch(`http://localhost:3000${endpoint}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
       })
       const data = await res.json()
 
-      if (data.error) { setError(data.error); return }
+      if (!res.ok || data.error) { 
+        setError(data.error || 'Login failed'); 
+        return; 
+      }
 
       localStorage.setItem('auction_token', data.token)
       localStorage.setItem('auction_user', JSON.stringify(data.user))
       navigate(data.user.role === 'admin' ? '/admin' : '/dashboard')
 
     } catch {
+      setError('Server offline - using local mode');
+      // Simplified local fallback for demo
+      const newUser = {
+        id: Date.now(),
+        name: form.name || form.email.split('@')[0],
+        email: form.email,
+        role: form.role
+      };
+      localStorage.setItem('auction_token', 'local-token');
+      localStorage.setItem('auction_user', JSON.stringify(newUser));
+      navigate(form.role === 'admin' ? '/admin' : '/dashboard');
+    } finally {
       // Backend offline — use localStorage as user store
       const stored: Record<string, { name: string; email: string; password: string; role: string }> =
         JSON.parse(localStorage.getItem('local_users') || '{}')
